@@ -1,66 +1,65 @@
 import fs from "node:fs";
-import postgres from "postgres";
+import { Prisma } from "@prisma/client";
 import { writeFileAtomic } from "./data-dir";
+import { getPrisma, hasDatabase } from "./prisma";
 
-const pool = globalThis as typeof globalThis & {
-  __quizSql?: ReturnType<typeof postgres>;
-  __quizSchema?: Promise<unknown>;
-};
-
-async function database() {
-  const url = process.env.DATABASE_URL_POOLED || process.env.DATABASE_URL || process.env.POSTGRES_URL;
-  if (!url) return null;
-  const sql = pool.__quizSql ??= postgres(url, { max: 5, prepare: false, connect_timeout: 10, idle_timeout: 20 });
-  await (pool.__quizSchema ??= sql.begin(async (tx) => {
-    await tx`SELECT pg_advisory_xact_lock(1606912381)`;
-    await tx`CREATE TABLE IF NOT EXISTS examprep_state (key text PRIMARY KEY, value jsonb NOT NULL)`;
-  }).catch((err) => {
-    delete pool.__quizSchema;
+export function readJsonFile<S>(file: string, normalize: (value: Partial<S>) => S): S {
+  try {
+    return normalize(JSON.parse(fs.readFileSync(file, "utf8")));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return normalize({});
     throw err;
-  }));
-  return sql;
+  }
 }
 
-/** Seed missing rows from legacy files, preserving data from before PostgreSQL was configured. */
-export function stateStore<S>(key: string, file: string, normalize: (value: Partial<S>) => S) {
-  function initial(): S {
+export function readRawJsonFile<S>(file: string): Partial<S> | null {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8")) as Partial<S>;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+/** Read legacy state from `examprep_state` (if it exists) or local file fallback. */
+export async function readLegacyState<S>(key: string, file?: string): Promise<Partial<S> | null> {
+  if (hasDatabase()) {
     try {
-      return normalize(JSON.parse(fs.readFileSync(file, "utf8")));
+      const row = await getPrisma().legacyState.findUnique({ where: { key } });
+      if (row?.value && typeof row.value === "object") {
+        return row.value as Partial<S>;
+      }
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return normalize({});
-      throw err;
+      // Ignore missing table errors (P2021) if the database was created fresh via Prisma.
+      if (!(err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2021")) {
+        throw err;
+      }
+    }
+  }
+  if (file && !process.env.VERCEL) {
+    return readRawJsonFile<S>(file);
+  }
+  return null;
+}
+
+/** Local JSON file store used only when no PostgreSQL DATABASE_URL is configured. */
+export function fileStateStore<S>(file: string, normalize: (value: Partial<S>) => S) {
+  function assertWritable() {
+    if (process.env.VERCEL) {
+      throw new Error("DATABASE_URL is not configured. Vercel serverless deployments require PostgreSQL.");
     }
   }
 
-  async function read(): Promise<S> {
-    const sql = await database();
-    if (!sql) return initial();
-    const [row] = await sql`SELECT value FROM examprep_state WHERE key = ${key}`;
-    if (row) return normalize(row.value);
-    await sql`INSERT INTO examprep_state (key, value) VALUES (${key}, ${JSON.stringify(initial())}::text::jsonb) ON CONFLICT DO NOTHING`;
-    const [saved] = await sql`SELECT value FROM examprep_state WHERE key = ${key}`;
-    return normalize(saved.value);
-  }
-
-  async function update<T>(fn: (state: S) => T) {
-    const sql = await database();
-    if (!sql) {
-      const state = initial();
+  return {
+    async read(): Promise<S> {
+      return readJsonFile(file, normalize);
+    },
+    async update<T>(fn: (state: S) => T) {
+      assertWritable();
+      const state = readJsonFile(file, normalize);
       const result = fn(state);
       writeFileAtomic(file, JSON.stringify(state));
       return { state, result };
-    }
-    return sql.begin(async (tx) => {
-      let [row] = await tx`SELECT value FROM examprep_state WHERE key = ${key} FOR UPDATE`;
-      if (!row) {
-        await tx`INSERT INTO examprep_state (key, value) VALUES (${key}, ${JSON.stringify(initial())}::text::jsonb) ON CONFLICT DO NOTHING`;
-        [row] = await tx`SELECT value FROM examprep_state WHERE key = ${key} FOR UPDATE`;
-      }
-      const state = normalize(row.value);
-      const result = fn(state);
-      await tx`UPDATE examprep_state SET value = ${JSON.stringify(state)}::text::jsonb WHERE key = ${key}`;
-      return { state, result };
-    });
-  }
-  return { read, update };
+    },
+  };
 }

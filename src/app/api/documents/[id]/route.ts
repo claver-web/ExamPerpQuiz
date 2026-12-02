@@ -7,7 +7,7 @@ export const dynamic = "force-dynamic";
 /** Delete a document and all questions that came from it. Attempt history for those questions is removed too. */
 async function DELETEHandler(_req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
-  cancelJob(id); // stop reading it if it is still being read
+  await cancelJob(id); // stop reading it if it is still being read
   const removed = await mutate((db) => {
     const ids = new Set(db.questions.filter((q) => q.docId === id).map((q) => q.id));
     db.questions = db.questions.filter((q) => q.docId !== id);

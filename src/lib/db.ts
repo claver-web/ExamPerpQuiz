@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { userFile } from "./accounts";
-import { stateStore } from "./storage";
+import { getPrisma, hasDatabase } from "./prisma";
+import { fileStateStore, readLegacyState } from "./storage";
 import { emptyLearn } from "./learn-types";
 import { currentScope } from "./scope";
 import type { DB, Question, QuestionFilters } from "./types";
@@ -19,13 +20,36 @@ const empty = (): DB => ({
   newsFetched: {},
 });
 
-const userStore = (id: string) => stateStore<DB>(`user:${id}`, userFile(id), (parsed) => ({
-  ...empty(), ...parsed,
-  learn: { ...emptyLearn(), ...parsed.learn },
-  settings: { agentQuestions: false, ...parsed.settings },
-}));
+const normalizeDB = (parsed: Partial<DB> | null | undefined): DB => ({
+  ...empty(),
+  ...parsed,
+  learn: { ...emptyLearn(), ...parsed?.learn },
+  settings: { agentQuestions: false, ...parsed?.settings },
+});
 
-export const loadUserDB = (id: string) => userStore(id).read();
+async function seedUserDB(id: string): Promise<DB> {
+  const legacy = await readLegacyState<DB>(`user:${id}`, userFile(id));
+  return normalizeDB(legacy);
+}
+
+export async function loadUserDB(id: string): Promise<DB> {
+  if (!hasDatabase()) {
+    return fileStateStore<DB>(userFile(id), normalizeDB).read();
+  }
+  const prisma = getPrisma();
+  const row = await prisma.userQuizState.findUnique({ where: { userId: id } });
+  if (row) return normalizeDB(row.data as Partial<DB>);
+
+  const initial = await seedUserDB(id);
+  const payload = JSON.stringify(initial);
+  await prisma.$executeRaw`
+    INSERT INTO "UserQuizState" ("userId", "data", "updatedAt")
+    VALUES (${id}, ${payload}::jsonb, NOW())
+    ON CONFLICT ("userId") DO NOTHING
+  `;
+  const saved = await prisma.userQuizState.findUnique({ where: { userId: id } });
+  return normalizeDB((saved?.data as Partial<DB>) ?? initial);
+}
 
 export function getDB(): DB {
   return currentScope().db;
@@ -33,7 +57,39 @@ export function getDB(): DB {
 
 export async function mutate<T>(fn: (db: DB) => T): Promise<T> {
   const scope = currentScope();
-  const { state, result } = await userStore(scope.id).update(fn);
+  if (!hasDatabase()) {
+    const { state, result } = await fileStateStore<DB>(userFile(scope.id), normalizeDB).update(fn);
+    scope.db = state;
+    return result;
+  }
+
+  const prisma = getPrisma();
+  const { state, result } = await prisma.$transaction(async (tx) => {
+    let rows = await tx.$queryRaw<{ data: unknown }[]>`
+      SELECT "data" FROM "UserQuizState" WHERE "userId" = ${scope.id} FOR UPDATE
+    `;
+    if (rows.length === 0) {
+      const initial = await seedUserDB(scope.id);
+      const payload = JSON.stringify(initial);
+      await tx.$executeRaw`
+        INSERT INTO "UserQuizState" ("userId", "data", "updatedAt")
+        VALUES (${scope.id}, ${payload}::jsonb, NOW())
+        ON CONFLICT ("userId") DO NOTHING
+      `;
+      rows = await tx.$queryRaw<{ data: unknown }[]>`
+        SELECT "data" FROM "UserQuizState" WHERE "userId" = ${scope.id} FOR UPDATE
+      `;
+    }
+    const current = normalizeDB((rows[0]?.data as Partial<DB>) ?? {});
+    const res = fn(current);
+    const updatedPayload = JSON.stringify(current);
+    await tx.$executeRaw`
+      UPDATE "UserQuizState"
+      SET "data" = ${updatedPayload}::jsonb, "updatedAt" = NOW()
+      WHERE "userId" = ${scope.id}
+    `;
+    return { state: current, result: res };
+  });
   scope.db = state;
   return result;
 }

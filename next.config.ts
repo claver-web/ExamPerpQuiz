@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["unpdf"],
+  serverExternalPackages: ["unpdf", "@prisma/client"],
   poweredByHeader: false,
   compress: true,
   // Pull in only the parts of these libraries that are used.

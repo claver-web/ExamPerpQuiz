@@ -43,7 +43,12 @@ src/lib/stats.ts       analytics
 ```
 
 - Model: `claude-opus-5-5` by default; set `ANTHROPIC_MODEL` (e.g. `claude-sonnet-5-5`, `claude-haiku-5-5`) to trade quality for cost on bulk extraction.
-- Set `DATABASE_URL` in `.env.local` to use PostgreSQL. If present, `DATABASE_URL_POOLED` takes precedence. On first use, the app creates the `examprep_state` table and imports existing local accounts and per-user quiz data as those records are accessed. Keep the existing data directory available during migration. Without a database URL, the app uses local JSON files.
+- Set `DATABASE_URL` (or `DATABASE_URL_POOLED` / `POSTGRES_URL` / `PRISMA_DATABASE_URL`) to use PostgreSQL with Prisma (`prisma/schema.prisma`). Run `npm run db:push` (or `npx prisma db push`) to create the tables (`Account`, `Order`, `Payment`, `UserQuizState`, `UploadJob`). Existing `examprep_state` rows or local `data/` JSON files are imported automatically on first access. Without a database URL in local development, the app uses local JSON files.
+- **Deploying on Vercel:**
+  1. Connect a PostgreSQL database (Vercel Postgres / Prisma Postgres / Neon) and ensure `DATABASE_URL` (and optionally `DATABASE_URL_POOLED`) is set in Vercel Project Environment Variables.
+  2. Set `AUTH_SECRET`, `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET`, `AUTH_URL` (your `https://...` domain), and your AI / Razorpay keys.
+  3. Push the Prisma schema once against your production database (`npx prisma db push`). `postinstall` and `build` automatically run `prisma generate`.
+  4. Verify connectivity at `/api/health`. Note: Vercel Serverless Functions have a 4.5 MB request payload limit on direct uploads.
 - Streaming endpoints (upload, agent, chat) send newline-delimited JSON so the UI can show live progress.
 
 ## Things to know

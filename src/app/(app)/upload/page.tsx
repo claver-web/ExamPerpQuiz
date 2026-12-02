@@ -9,15 +9,16 @@ import { pendingJobs } from "@/lib/upload-jobs";
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Upload PDF" };
 
-function UploadPage() {
+async function UploadPage() {
   const docs = [...getDB().documents].reverse();
+  const pending = await pendingJobs();
   return (
     <>
       <PageHeader
         title="Add a PDF"
         subtitle="Choose a PDF of MCQs. We pick out each question, find the answer and sort it by subject and topic."
       />
-      <UploadForm hasKey={hasApiKey()} pending={pendingJobs()} />
+      <UploadForm hasKey={hasApiKey()} pending={pending} />
       {docs.length > 0 && (
         <div className="mt-8">
           <h2 className="mb-2 text-xl font-bold">Your PDFs</h2>
