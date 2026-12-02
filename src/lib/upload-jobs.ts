@@ -5,7 +5,7 @@ import { insertQuestions, getDB, mutate, uid } from "./db";
 import { activeProvider } from "./ai";
 import { closePdf, extractSlice, normalizeExtracted, openPdf, pageTexts, tailAnswerKey, type Hints, type PdfSource } from "./extract";
 import { deleteGeminiFile, uploadPdfToGemini, type GeminiFile } from "./llm";
-import { getPrisma, hasDatabase } from "./prisma";
+import { hasDatabase, withDbRetry } from "./prisma";
 import { safeId } from "./accounts";
 import { currentUserId } from "./scope";
 
@@ -120,14 +120,16 @@ const GONE = "This PDF was deleted, so reading stopped.";
 
 export async function getJob(id: string): Promise<Job | null> {
   if (!hasDatabase()) return readLocal(id);
-  const row = await getPrisma().uploadJob.findFirst({
-    where: { id, userId: currentUserId() },
-    select: {
-      id: true, userId: true, name: true, hints: true, useAi: true, pages: true, partSize: true,
-      parts: true, nextPart: true, added: true, found: true, duplicates: true, method: true,
-      warnings: true, answerKey: true, geminiFile: true, status: true, createdAt: true,
-    },
-  });
+  const row = await withDbRetry((prisma) =>
+    prisma.uploadJob.findFirst({
+      where: { id, userId: currentUserId() },
+      select: {
+        id: true, userId: true, name: true, hints: true, useAi: true, pages: true, partSize: true,
+        parts: true, nextPart: true, added: true, found: true, duplicates: true, method: true,
+        warnings: true, answerKey: true, geminiFile: true, status: true, createdAt: true,
+      },
+    }),
+  );
   return row ? toJob(row) : null;
 }
 
@@ -148,15 +150,17 @@ export async function pendingJobs(): Promise<JobView[]> {
     return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map(view);
   }
 
-  const rows = await getPrisma().uploadJob.findMany({
-    where: { userId: currentUserId(), status: "running", pdfData: { not: null } },
-    orderBy: { createdAt: "asc" },
-    select: {
-      id: true, userId: true, name: true, hints: true, useAi: true, pages: true, partSize: true,
-      parts: true, nextPart: true, added: true, found: true, duplicates: true, method: true,
-      warnings: true, answerKey: true, geminiFile: true, status: true, createdAt: true,
-    },
-  });
+  const rows = await withDbRetry((prisma) =>
+    prisma.uploadJob.findMany({
+      where: { userId: currentUserId(), status: "running", pdfData: { not: null } },
+      orderBy: { createdAt: "asc" },
+      select: {
+        id: true, userId: true, name: true, hints: true, useAi: true, pages: true, partSize: true,
+        parts: true, nextPart: true, added: true, found: true, duplicates: true, method: true,
+        warnings: true, answerKey: true, geminiFile: true, status: true, createdAt: true,
+      },
+    }),
+  );
   return rows.map(toJob).filter((j) => hasDoc(j.id)).map(view);
 }
 
@@ -215,33 +219,35 @@ export async function createJob(tmp: string, name: string, hints: Hints, useAi: 
   await mutate((db) => {
     db.documents.push({ id, name, pages, questionCount: 0, method: "text", uploadedAt: createdAt.toISOString() });
   });
-  const row = await getPrisma().uploadJob.create({
-    data: {
-      id,
-      userId: currentUserId(),
-      name,
-      hints: hints as object,
-      useAi,
-      pages,
-      partSize,
-      parts,
-      nextPart: 0,
-      added: 0,
-      found: 0,
-      duplicates: 0,
-      method: "text",
-      warnings: [],
-      answerKey: key,
-      pdfData: buf,
-      status: "running",
-      createdAt,
-    },
-    select: {
-      id: true, userId: true, name: true, hints: true, useAi: true, pages: true, partSize: true,
-      parts: true, nextPart: true, added: true, found: true, duplicates: true, method: true,
-      warnings: true, answerKey: true, geminiFile: true, status: true, createdAt: true,
-    },
-  });
+  const row = await withDbRetry((prisma) =>
+    prisma.uploadJob.create({
+      data: {
+        id,
+        userId: currentUserId(),
+        name,
+        hints: hints as object,
+        useAi,
+        pages,
+        partSize,
+        parts,
+        nextPart: 0,
+        added: 0,
+        found: 0,
+        duplicates: 0,
+        method: "text",
+        warnings: [],
+        answerKey: key,
+        pdfData: buf,
+        status: "running",
+        createdAt,
+      },
+      select: {
+        id: true, userId: true, name: true, hints: true, useAi: true, pages: true, partSize: true,
+        parts: true, nextPart: true, added: true, found: true, duplicates: true, method: true,
+        warnings: true, answerKey: true, geminiFile: true, status: true, createdAt: true,
+      },
+    }),
+  );
   return toJob(row);
 }
 
@@ -260,7 +266,7 @@ export async function runNextPart(id: string): Promise<Job> {
     }
     buf = fs.readFileSync(pdfFile(id));
   } else {
-    const row = await getPrisma().uploadJob.findFirst({ where: { id, userId: currentUserId() } });
+    const row = await withDbRetry((prisma) => prisma.uploadJob.findFirst({ where: { id, userId: currentUserId() } }));
     if (!row) throw new Error("This upload was not found. Please add the PDF again.");
     job = toJob(row);
     if (job.status === "done") return job;
@@ -299,10 +305,12 @@ export async function runNextPart(id: string): Promise<Job> {
             } finally {
               fs.rmSync(tmpPdf, { force: true });
             }
-            await getPrisma().uploadJob.update({
-              where: { id },
-              data: { geminiFile: job.geminiFile as object },
-            });
+            await withDbRetry((prisma) =>
+              prisma.uploadJob.update({
+                where: { id },
+                data: { geminiFile: job.geminiFile as object },
+              }),
+            );
           }
         }
         return { uri: job.geminiFile!.uri };
@@ -342,20 +350,22 @@ export async function runNextPart(id: string): Promise<Job> {
         if (job.geminiFile) await deleteGeminiFile(job.geminiFile.name);
       }
     } else {
-      await getPrisma().uploadJob.update({
-        where: { id },
-        data: {
-          nextPart: job.nextPart,
-          added: job.added,
-          found: job.found,
-          duplicates: job.duplicates,
-          method: job.method,
-          warnings: job.warnings,
-          geminiFile: job.geminiFile ? (job.geminiFile as object) : undefined,
-          status: job.status,
-          ...(job.status === "done" ? { pdfData: null } : {}),
-        },
-      });
+      await withDbRetry((prisma) =>
+        prisma.uploadJob.update({
+          where: { id },
+          data: {
+            nextPart: job.nextPart,
+            added: job.added,
+            found: job.found,
+            duplicates: job.duplicates,
+            method: job.method,
+            warnings: job.warnings,
+            geminiFile: job.geminiFile ? (job.geminiFile as object) : undefined,
+            status: job.status,
+            ...(job.status === "done" ? { pdfData: null } : {}),
+          },
+        }),
+      );
       if (job.status === "done" && job.geminiFile) {
         await deleteGeminiFile(job.geminiFile.name);
       }
@@ -379,7 +389,7 @@ export async function cancelJob(id: string): Promise<boolean> {
 
   const job = await getJob(id);
   if (!job) return false;
-  await getPrisma().uploadJob.deleteMany({ where: { id, userId: currentUserId() } });
+  await withDbRetry((prisma) => prisma.uploadJob.deleteMany({ where: { id, userId: currentUserId() } }));
   if (job.geminiFile) void deleteGeminiFile(job.geminiFile.name);
   return true;
 }

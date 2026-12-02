@@ -3,7 +3,7 @@ import path from "node:path";
 import { Prisma } from "@prisma/client";
 import { DATA_DIR } from "./data-dir";
 import { FREE_AI_PER_MONTH, PRICES, PRO_AI_PER_MONTH, PlanLimitError, type PriceId } from "./plans";
-import { getPrisma, hasDatabase } from "./prisma";
+import { hasDatabase, withDbRetry } from "./prisma";
 import { fileStateStore, readLegacyState } from "./storage";
 import { currentUserId } from "./scope";
 
@@ -88,51 +88,52 @@ async function ensureLegacyAccountsMigrated(): Promise<void> {
     globalMigration.__accountsMigrated = (async () => {
       const legacy = await readLegacyState<Store>("accounts", FILE);
       if (!legacy) return;
-      const prisma = getPrisma();
-      const users = Object.values(legacy.users ?? {});
-      if (users.length > 0) {
-        await prisma.account.createMany({
-          data: users.map((u) => ({
-            id: u.id,
-            email: u.email,
-            name: u.name,
-            image: u.image ?? null,
-            createdAt: u.createdAt ? new Date(u.createdAt) : new Date(),
-            proUntil: u.proUntil ? new Date(u.proUntil) : null,
-            usageMonth: u.usage?.month ?? month(),
-            usageUsed: u.usage?.used ?? 0,
-          })),
-          skipDuplicates: true,
-        });
-      }
-      const userIds = new Set(users.map((u) => u.id));
-      const orders = Object.values(legacy.orders ?? {}).filter((o) => userIds.has(o.userId));
-      if (orders.length > 0) {
-        await prisma.order.createMany({
-          data: orders.map((o) => ({
-            id: o.id,
-            userId: o.userId,
-            price: o.price,
-            amountPaise: o.amountPaise,
-            createdAt: o.createdAt ? new Date(o.createdAt) : new Date(),
-          })),
-          skipDuplicates: true,
-        });
-      }
-      const orderIds = new Set(orders.map((o) => o.id));
-      const payments = Object.values(legacy.payments ?? {}).filter((p) => userIds.has(p.userId) && orderIds.has(p.orderId));
-      if (payments.length > 0) {
-        await prisma.payment.createMany({
-          data: payments.map((p) => ({
-            id: p.id,
-            orderId: p.orderId,
-            userId: p.userId,
-            price: p.price,
-            at: p.at ? new Date(p.at) : new Date(),
-          })),
-          skipDuplicates: true,
-        });
-      }
+      await withDbRetry(async (prisma) => {
+        const users = Object.values(legacy.users ?? {});
+        if (users.length > 0) {
+          await prisma.account.createMany({
+            data: users.map((u) => ({
+              id: u.id,
+              email: u.email,
+              name: u.name,
+              image: u.image ?? null,
+              createdAt: u.createdAt ? new Date(u.createdAt) : new Date(),
+              proUntil: u.proUntil ? new Date(u.proUntil) : null,
+              usageMonth: u.usage?.month ?? month(),
+              usageUsed: u.usage?.used ?? 0,
+            })),
+            skipDuplicates: true,
+          });
+        }
+        const userIds = new Set(users.map((u) => u.id));
+        const orders = Object.values(legacy.orders ?? {}).filter((o) => userIds.has(o.userId));
+        if (orders.length > 0) {
+          await prisma.order.createMany({
+            data: orders.map((o) => ({
+              id: o.id,
+              userId: o.userId,
+              price: o.price,
+              amountPaise: o.amountPaise,
+              createdAt: o.createdAt ? new Date(o.createdAt) : new Date(),
+            })),
+            skipDuplicates: true,
+          });
+        }
+        const orderIds = new Set(orders.map((o) => o.id));
+        const payments = Object.values(legacy.payments ?? {}).filter((p) => userIds.has(p.userId) && orderIds.has(p.orderId));
+        if (payments.length > 0) {
+          await prisma.payment.createMany({
+            data: payments.map((p) => ({
+              id: p.id,
+              orderId: p.orderId,
+              userId: p.userId,
+              price: p.price,
+              at: p.at ? new Date(p.at) : new Date(),
+            })),
+            skipDuplicates: true,
+          });
+        }
+      });
     })().catch((err) => {
       delete globalMigration.__accountsMigrated;
       throw err;
@@ -175,38 +176,39 @@ export async function upsertAccount(p: { id: string; email: string; name?: strin
   }
 
   await ensureLegacyAccountsMigrated();
-  const prisma = getPrisma();
-  const existing = await prisma.account.findUnique({ where: { id: p.id } });
-  if (existing) {
-    const updated = await prisma.account.update({
-      where: { id: p.id },
-      data: {
-        email: p.email || existing.email,
-        name: p.name || existing.name,
-        image: p.image ?? existing.image,
-      },
-    });
-    return toAccount(updated);
-  }
-  try {
-    const created = await prisma.account.create({
-      data: {
-        id: p.id,
-        email: p.email,
-        name: p.name || p.email.split("@")[0],
-        image: p.image ?? null,
-        usageMonth: month(),
-        usageUsed: 0,
-      },
-    });
-    return toAccount(created);
-  } catch (err) {
-    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-      const raceRow = await prisma.account.findUnique({ where: { id: p.id } });
-      if (raceRow) return toAccount(raceRow);
+  return withDbRetry(async (prisma) => {
+    const existing = await prisma.account.findUnique({ where: { id: p.id } });
+    if (existing) {
+      const updated = await prisma.account.update({
+        where: { id: p.id },
+        data: {
+          email: p.email || existing.email,
+          name: p.name || existing.name,
+          image: p.image ?? existing.image,
+        },
+      });
+      return toAccount(updated);
     }
-    throw err;
-  }
+    try {
+      const created = await prisma.account.create({
+        data: {
+          id: p.id,
+          email: p.email,
+          name: p.name || p.email.split("@")[0],
+          image: p.image ?? null,
+          usageMonth: month(),
+          usageUsed: 0,
+        },
+      });
+      return toAccount(created);
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+        const raceRow = await prisma.account.findUnique({ where: { id: p.id } });
+        if (raceRow) return toAccount(raceRow);
+      }
+      throw err;
+    }
+  });
 }
 
 export async function getAccount(id: string): Promise<Account | null> {
@@ -214,7 +216,7 @@ export async function getAccount(id: string): Promise<Account | null> {
     return (await localAccounts.read()).users[id] ?? null;
   }
   await ensureLegacyAccountsMigrated();
-  const row = await getPrisma().account.findUnique({ where: { id } });
+  const row = await withDbRetry((prisma) => prisma.account.findUnique({ where: { id } }));
   return row ? toAccount(row) : null;
 }
 
@@ -243,20 +245,22 @@ export async function consumeAi() {
 
   const id = currentUserId();
   await ensureLegacyAccountsMigrated();
-  await getPrisma().$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<AccountRow[]>`
-      SELECT "id", "email", "name", "image", "createdAt", "proUntil", "usageMonth", "usageUsed"
-      FROM "Account" WHERE "id" = ${id} FOR UPDATE
-    `;
-    const row = rows[0];
-    if (!row) throw new Error("Account not found. Sign in again.");
-    const st = aiStatus(toAccount(row));
-    if (st.left <= 0) throw new PlanLimitError(st.pro, st.limit);
-    await tx.account.update({
-      where: { id },
-      data: { usageMonth: month(), usageUsed: st.used + 1 },
-    });
-  });
+  await withDbRetry((prisma) =>
+    prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw<AccountRow[]>`
+        SELECT "id", "email", "name", "image", "createdAt", "proUntil", "usageMonth", "usageUsed"
+        FROM "Account" WHERE "id" = ${id} FOR UPDATE
+      `;
+      const row = rows[0];
+      if (!row) throw new Error("Account not found. Sign in again.");
+      const st = aiStatus(toAccount(row));
+      if (st.left <= 0) throw new PlanLimitError(st.pro, st.limit);
+      await tx.account.update({
+        where: { id },
+        data: { usageMonth: month(), usageUsed: st.used + 1 },
+      });
+    }),
+  );
 }
 
 /** True when the signed-in user still has an AI use left (does not spend it). */
@@ -275,16 +279,18 @@ export async function recordOrder(o: Omit<Order, "createdAt">) {
     return result;
   }
   await ensureLegacyAccountsMigrated();
-  await getPrisma().order.upsert({
-    where: { id: o.id },
-    update: {},
-    create: {
-      id: o.id,
-      userId: o.userId,
-      price: o.price,
-      amountPaise: o.amountPaise,
-    },
-  });
+  await withDbRetry((prisma) =>
+    prisma.order.upsert({
+      where: { id: o.id },
+      update: {},
+      create: {
+        id: o.id,
+        userId: o.userId,
+        price: o.price,
+        amountPaise: o.amountPaise,
+      },
+    }),
+  );
 }
 
 export async function getOrder(id: string): Promise<Order | null> {
@@ -292,7 +298,7 @@ export async function getOrder(id: string): Promise<Order | null> {
     return (await localAccounts.read()).orders[id] ?? null;
   }
   await ensureLegacyAccountsMigrated();
-  const row = await getPrisma().order.findUnique({ where: { id } });
+  const row = await withDbRetry((prisma) => prisma.order.findUnique({ where: { id } }));
   if (!row) return null;
   return {
     id: row.id,
@@ -322,34 +328,36 @@ export async function grantPro(paymentId: string, orderId: string) {
   }
 
   await ensureLegacyAccountsMigrated();
-  return getPrisma().$transaction(async (tx) => {
-    const existingPayment = await tx.payment.findUnique({ where: { id: paymentId } });
-    if (existingPayment) {
-      const existingAcct = await tx.account.findUnique({ where: { id: existingPayment.userId } });
-      return { granted: false, account: existingAcct ? toAccount(existingAcct) : null };
-    }
-    const order = await tx.order.findUnique({ where: { id: orderId } });
-    if (!order) return { granted: false, account: null };
-    const rows = await tx.$queryRaw<AccountRow[]>`
-      SELECT "id", "email", "name", "image", "createdAt", "proUntil", "usageMonth", "usageUsed"
-      FROM "Account" WHERE "id" = ${order.userId} FOR UPDATE
-    `;
-    const acctRow = rows[0];
-    if (!acctRow) return { granted: false, account: null };
-    const priceId = order.price as PriceId;
-    const days = PRICES[priceId]?.days ?? 30;
-    const start = acctRow.proUntil && acctRow.proUntil.getTime() > Date.now() ? new Date(acctRow.proUntil) : new Date();
-    start.setUTCDate(start.getUTCDate() + days);
+  return withDbRetry((prisma) =>
+    prisma.$transaction(async (tx) => {
+      const existingPayment = await tx.payment.findUnique({ where: { id: paymentId } });
+      if (existingPayment) {
+        const existingAcct = await tx.account.findUnique({ where: { id: existingPayment.userId } });
+        return { granted: false, account: existingAcct ? toAccount(existingAcct) : null };
+      }
+      const order = await tx.order.findUnique({ where: { id: orderId } });
+      if (!order) return { granted: false, account: null };
+      const rows = await tx.$queryRaw<AccountRow[]>`
+        SELECT "id", "email", "name", "image", "createdAt", "proUntil", "usageMonth", "usageUsed"
+        FROM "Account" WHERE "id" = ${order.userId} FOR UPDATE
+      `;
+      const acctRow = rows[0];
+      if (!acctRow) return { granted: false, account: null };
+      const priceId = order.price as PriceId;
+      const days = PRICES[priceId]?.days ?? 30;
+      const start = acctRow.proUntil && acctRow.proUntil.getTime() > Date.now() ? new Date(acctRow.proUntil) : new Date();
+      start.setUTCDate(start.getUTCDate() + days);
 
-    const updated = await tx.account.update({
-      where: { id: acctRow.id },
-      data: { proUntil: start },
-    });
-    await tx.payment.create({
-      data: { id: paymentId, orderId, userId: acctRow.id, price: order.price },
-    });
-    return { granted: true, account: toAccount(updated) };
-  });
+      const updated = await tx.account.update({
+        where: { id: acctRow.id },
+        data: { proUntil: start },
+      });
+      await tx.payment.create({
+        data: { id: paymentId, orderId, userId: acctRow.id, price: order.price },
+      });
+      return { granted: true, account: toAccount(updated) };
+    }),
+  );
 }
 
 /** Give back the AI use when the AI call failed, so people are never charged for an error. */
@@ -364,17 +372,19 @@ export async function refundAi() {
   }
 
   const id = currentUserId();
-  await getPrisma().$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<{ usageMonth: string; usageUsed: number }[]>`
-      SELECT "usageMonth", "usageUsed" FROM "Account" WHERE "id" = ${id} FOR UPDATE
-    `;
-    const row = rows[0];
-    if (!row || row.usageMonth !== month() || row.usageUsed <= 0) return;
-    await tx.account.update({
-      where: { id },
-      data: { usageUsed: row.usageUsed - 1 },
-    });
-  });
+  await withDbRetry((prisma) =>
+    prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw<{ usageMonth: string; usageUsed: number }[]>`
+        SELECT "usageMonth", "usageUsed" FROM "Account" WHERE "id" = ${id} FOR UPDATE
+      `;
+      const row = rows[0];
+      if (!row || row.usageMonth !== month() || row.usageUsed <= 0) return;
+      await tx.account.update({
+        where: { id },
+        data: { usageUsed: row.usageUsed - 1 },
+      });
+    }),
+  );
 }
 
 /** Spend one AI use around an AI call; refund it if the call throws. */

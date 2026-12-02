@@ -1,4 +1,4 @@
-import { getPrisma, hasDatabase } from "@/lib/prisma";
+import { hasDatabase, withDbRetry } from "@/lib/prisma";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,7 +11,7 @@ export async function GET() {
     return Response.json({ ok: true, database: "local", timestamp: new Date().toISOString() });
   }
   try {
-    await getPrisma().$queryRaw`SELECT 1`;
+    await withDbRetry((prisma) => prisma.$queryRaw`SELECT 1`);
     return Response.json({ ok: true, database: "prisma", timestamp: new Date().toISOString() });
   } catch (err) {
     return Response.json(

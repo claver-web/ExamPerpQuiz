@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { Prisma } from "@prisma/client";
 import { writeFileAtomic } from "./data-dir";
-import { getPrisma, hasDatabase } from "./prisma";
+import { getPrisma, hasDatabase, withDbRetry } from "./prisma";
 
 export function readJsonFile<S>(file: string, normalize: (value: Partial<S>) => S): S {
   try {
@@ -25,7 +25,7 @@ export function readRawJsonFile<S>(file: string): Partial<S> | null {
 export async function readLegacyState<S>(key: string, file?: string): Promise<Partial<S> | null> {
   if (hasDatabase()) {
     try {
-      const row = await getPrisma().legacyState.findUnique({ where: { key } });
+      const row = await withDbRetry((prisma) => prisma.legacyState.findUnique({ where: { key } }));
       if (row?.value && typeof row.value === "object") {
         return row.value as Partial<S>;
       }
